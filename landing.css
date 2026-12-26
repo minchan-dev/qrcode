@@ -26,6 +26,9 @@
   --accent-soft: #eff4ff;
   --accent-fg: #1d4ed8;
   --on-accent: #ffffff;
+  /* 흰 글자를 올리는 배경. 다크 모드에서도 대비 4.5:1을 넘도록 같은 값을 쓴다 */
+  --accent-solid: #2563eb;
+  --accent-solid-hover: #1d4ed8;
 
   --ok-bg: #e8f6ee;
   --ok-fg: #136c3a;
@@ -138,7 +141,7 @@ img {
   z-index: 100;
   padding: 10px 14px;
   border-radius: var(--radius);
-  background: var(--accent);
+  background: var(--accent-solid);
   color: var(--on-accent);
   font-weight: 700;
   text-decoration: none;
@@ -171,12 +174,12 @@ img {
   border-radius: 12px;
 }
 .btn-primary {
-  background: var(--accent);
+  background: var(--accent-solid);
   color: var(--on-accent);
   border: none;
 }
 .btn-primary:hover {
-  background: var(--accent-hover);
+  background: var(--accent-solid-hover);
 }
 .btn-lg.btn-primary {
   box-shadow: 0 8px 20px rgba(37, 99, 235, 0.28);
@@ -245,7 +248,7 @@ img {
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #ffffff;
   display: inline-flex;
   align-items: center;
@@ -778,7 +781,7 @@ img {
   width: 40px;
   height: 40px;
   border-radius: 12px;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #ffffff;
   font-weight: 800;
   font-size: 18px;

@@ -10,13 +10,53 @@
 // qr-code-styling.js를 <script> 태그로 불러오면 전역 변수 QRCodeStyling으로 노출됨
 // (ES 모듈 import 아님 — 브라우저 전역 스크립트 방식)
 
+/* ==================== 저장소 (localStorage) ==================== */
+/*
+ * 쿠키·사이트 데이터를 막아 둔 브라우저에서는 localStorage에 접근만 해도
+ * 에러가 난다. 그래서 읽기·쓰기는 모두 아래 함수를 거치고, 막혀 있으면
+ * 이 탭이 열려 있는 동안만 메모리에 담아 둔다.
+ */
+const memoryStorage = new Map();
+let lastStorageError = null; // null | "full"(용량 부족) | "blocked"(접근 불가)
+
+function storageGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return memoryStorage.get(key) ?? null;
+  }
+}
+
+/** @returns {boolean} 브라우저에 실제로 저장했으면 true */
+function storageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    lastStorageError = null;
+    return true;
+  } catch (err) {
+    const isFull =
+      err?.name === "QuotaExceededError" || err?.name === "NS_ERROR_DOM_QUOTA_REACHED";
+    lastStorageError = isFull ? "full" : "blocked";
+    if (!isFull) memoryStorage.set(key, value);
+    return false;
+  }
+}
+
+function getStorageErrorMessage() {
+  return lastStorageError === "blocked"
+    ? "브라우저가 저장을 막고 있어서 이 창을 닫으면 사라져요. 브라우저의 쿠키·사이트 데이터 설정을 확인해 주세요."
+    : "저장 공간이 부족해요. 오래된 기록을 지워 주세요.";
+}
+
 let currentQrCode = null;
+let currentQrData = null; // 지금 미리보기에 그려진 QR의 내용 (없으면 null)
 // 도트/모서리를 "투명(구멍 뚫기)"으로 설정했을 때, 뚫린 구멍이 반영된 svg
 // 엘리먼트와 원본 크기(px). 내보내기(다운로드) 시 qr-code-styling의 기본
 // download()는 이 구멍을 반영하지 않으므로(내부적으로 옵션에서 svg를 다시
 // 만들기 때문), 이 값이 있으면 그것을 직접 사용해 다운로드한다.
 let currentHolePunchedSvg = null;
 let logoDataUrl = null;
+let logoCompactDataUrl = null; // 기록·스타일 저장용으로 줄인 로고
 let autoPreviewTimer = null;
 let autoHistoryTimer = null;
 let suppressHistoryRecord = false;
@@ -134,11 +174,107 @@ function formatICalDate(datetimeLocalValue) {
   return `${year}${month}${day}T${hour}${minute}00`;
 }
 
+// "://" 없이 쓰는 주소들. 앞에 https://를 붙이면 안 된다.
+// (localhost:3000처럼 포트가 붙은 주소와 헷갈리지 않도록 목록으로 확인)
+const PLAIN_SCHEME_PATTERN =
+  /^(mailto|tel|sms|smsto|mms|mmsto|geo|facetime|facetime-audio|magnet):/i;
+
+/**
+ * URL 입력값을 QR에 담을 주소로 바꾼다.
+ * @returns {{url?: string, error?: string}}
+ */
+function normalizeUrl(input) {
+  const encodeSpaces = (value) => value.replace(/\s/g, (ch) => encodeURIComponent(ch));
+
+  if (PLAIN_SCHEME_PATTERN.test(input)) return { url: encodeSpaces(input) };
+
+  const url = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(input) ? input : `https://${input}`;
+  const host = url.replace(/^[^:]+:\/\//, "").split(/[/?#]/)[0];
+  if (/\s/.test(host)) {
+    return { error: "주소에 공백이 들어 있어요. 공백을 지우고 다시 확인해 주세요." };
+  }
+
+  const encoded = encodeSpaces(url);
+  try {
+    new URL(encoded);
+  } catch {
+    return { error: "주소 형식이 올바르지 않아요. 예: example.com" };
+  }
+  return { url: encoded };
+}
+
+/**
+ * 값은 채워졌지만 QR로 만들면 안 되는 입력을 찾는다. (빈 필수값은 buildDataString이 확인)
+ * @returns {{id: string, message: string} | null}
+ */
+function findInputProblem(type) {
+  const valueOf = (id) => document.getElementById(id).value.trim();
+
+  if (type === "url") {
+    const input = valueOf("url-input");
+    const error = input ? normalizeUrl(input).error : null;
+    return error ? { id: "url-input", message: error } : null;
+  }
+
+  if (type === "event") {
+    const start = valueOf("event-start");
+    const end = valueOf("event-end");
+    if (start && end && new Date(end) < new Date(start)) {
+      return { id: "event-end", message: "종료 일시가 시작 일시보다 빨라요." };
+    }
+    return null;
+  }
+
+  if (type === "geo") {
+    const lat = valueOf("geo-lat");
+    const lng = valueOf("geo-lng");
+    if (lat && !(Math.abs(Number(lat)) <= 90)) {
+      return { id: "geo-lat", message: "위도는 -90부터 90 사이여야 해요." };
+    }
+    if (lng && !(Math.abs(Number(lng)) <= 180)) {
+      return { id: "geo-lng", message: "경도는 -180부터 180 사이여야 해요." };
+    }
+  }
+  return null;
+}
+
+/** 잘못된 입력칸 바로 아래에 이유를 보여준다. problem이 null이면 안내를 지운다. */
+function renderInputProblem(problem) {
+  const current = document.querySelector(".field-error");
+  if (current && problem && current.id === `${problem.id}-error`) {
+    if (current.textContent !== problem.message) current.textContent = problem.message;
+    return;
+  }
+  if (current) {
+    const oldInput = document.getElementById(current.id.replace(/-error$/, ""));
+    oldInput?.removeAttribute("aria-invalid");
+    oldInput?.removeAttribute("aria-describedby");
+    current.remove();
+  }
+  if (!problem) return;
+
+  const input = document.getElementById(problem.id);
+  const errorEl = document.createElement("p");
+  errorEl.className = "field-error";
+  errorEl.id = `${problem.id}-error`;
+  errorEl.textContent = problem.message;
+  input.setAttribute("aria-invalid", "true");
+  input.setAttribute("aria-describedby", errorEl.id);
+  input.closest("label").after(errorEl);
+}
+
 /**
  * 선택된 QR 종류와 화면 입력값을 바탕으로 QR에 실제로 인코딩할 데이터 문자열을 생성.
- * 필수값이 비어있으면 alert를 띄우고 null을 반환한다.
+ * 필수값이 비어있거나 값이 잘못되면 alert를 띄우고(silent가 아닐 때) null을 반환한다.
  */
 function buildDataString(type, { silent = false } = {}) {
+  const problem = findInputProblem(type);
+  renderInputProblem(problem);
+  if (problem) {
+    if (!silent) showAlert(problem.message);
+    return null;
+  }
+
   switch (type) {
     case "text": {
       const text = document.getElementById("text-content").value.trim();
@@ -172,15 +308,12 @@ function buildDataString(type, { silent = false } = {}) {
     }
 
     case "url": {
-      let url = document.getElementById("url-input").value.trim();
+      const url = document.getElementById("url-input").value.trim();
       if (!url) {
         if (!silent) showAlert("URL을 입력해주세요.");
         return null;
       }
-      if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(url)) {
-        url = `https://${url}`;
-      }
-      return url;
+      return normalizeUrl(url).url;
     }
 
     case "email": {
@@ -306,13 +439,6 @@ function buildDataString(type, { silent = false } = {}) {
   }
 }
 
-/**
- * QR 코드를 생성하는 함수
- *
- * @param {string} data - QR 코드에 인코딩할 데이터 (이미 형식이 맞춰진 최종 문자열)
- * @param {object} settings - 사용자 커스터마이징 옵션
- * @returns {QRCodeStyling} 생성된 QRCodeStyling 인스턴스
- */
 /* ==================== 명도 대비 검사 (WCAG relative luminance) ==================== */
 
 function sRGBToLinear(c) {
@@ -375,6 +501,22 @@ function computeMinContrastRatio() {
     }
   }
   return minRatio;
+}
+
+/**
+ * 점·모서리가 배경보다 밝은(색이 반전된) QR인지 확인한다.
+ * 대비가 충분해도 색 반전을 읽지 못하는 스캐너가 있다.
+ */
+function isInvertedQr(settings) {
+  const bgColors = extractColorsForContrast(settings.backgroundOptions);
+  const fgColors = [
+    settings.dotsOptions,
+    settings.cornersSquareOptions,
+    settings.cornersDotOptions,
+  ].flatMap(extractColorsForContrast);
+  return bgColors.some((bg) =>
+    fgColors.some((fg) => getRelativeLuminance(fg) > getRelativeLuminance(bg)),
+  );
 }
 
 function applyContrastWarning(warningEl, textEl, ratio) {
@@ -454,11 +596,76 @@ function updateDensityWarning(qrCode, data) {
 
 /* ==================== QR 코드 생성 ==================== */
 
+const QUIET_ZONE_MODULES = 4; // QR 표준이 요구하는 바깥 여백(칸)
+
+/** QR 한 변의 칸(모듈) 수. 내용이 최대 용량을 넘으면 라이브러리가 에러를 던진다. */
+function getModuleCount(data, errorCorrectionLevel) {
+  // 칸 수만 필요하므로, 느린 그리기 단계는 건너뛴다 (vendor에 고정된 1.9.2 기준)
+  class ModuleCounter extends QRCodeStyling {
+    _setupSvg() {}
+    _setupCanvas() {}
+  }
+  const counter = new ModuleCounter({
+    data: toUtf8BinaryString(data),
+    qrOptions: { typeNumber: 0, errorCorrectionLevel },
+  });
+  return counter._qr.getModuleCount();
+}
+
+/**
+ * qr-code-styling과 같은 방식으로 점 크기를 계산할 때 쓰는 한 변의 칸 수.
+ * 원형 QR은 원 안에 사각형 QR이 들어가므로 √2배만큼 자리가 더 필요하다.
+ */
+function getSpanModules(moduleCount, shape) {
+  return shape === "circle" ? moduleCount * Math.SQRT2 : moduleCount;
+}
+
+/** 표준 여백(4칸)이 나오는 margin(px)을 계산한다. */
+function getAutoMargin(moduleCount, { shape, width, height }) {
+  const size = Math.min(width, height);
+  const span = getSpanModules(moduleCount, shape);
+  const dotSize = Math.floor(size / (span + QUIET_ZONE_MODULES * 2));
+  if (dotSize < 1) return 0;
+  return Math.floor((size - span * dotSize) / 2);
+}
+
+/** 실제로 그려진 QR의 바깥 여백이 몇 칸인지 계산한다. */
+function getQuietZoneModules(moduleCount, { shape, margin, width, height }) {
+  const size = Math.min(width, height);
+  const span = getSpanModules(moduleCount, shape);
+  const actualMargin = margin ?? getAutoMargin(moduleCount, { shape, width, height });
+  const dotSize = Math.floor((size - actualMargin * 2) / span);
+  if (dotSize < 1) return 0;
+  return (size - span * dotSize) / 2 / dotSize;
+}
+
+/** 생성 에러를 사용자에게 보여줄 문장으로 바꾼다. */
+function getGenerateErrorMessage(err) {
+  if (typeof QRCodeStyling === "undefined") {
+    return "QR을 만드는 데 필요한 파일을 불러오지 못했어요. 페이지를 새로고침해 주세요.";
+  }
+  const text = String(err?.message ?? err);
+  if (/overflow/i.test(text)) {
+    return "내용이 너무 길어요. 줄이거나 오류 복원율을 낮춰 주세요.";
+  }
+  if (/too small/i.test(text)) {
+    return "QR 크기가 너무 작아요. 너비와 높이를 키우거나 바깥 여백을 줄여 주세요.";
+  }
+  return "QR을 만들지 못했어요. 입력한 내용과 디자인 설정을 확인해 주세요.";
+}
+
+/**
+ * QR 코드를 생성하는 함수
+ *
+ * @param {string} data - QR 코드에 인코딩할 데이터 (이미 형식이 맞춰진 최종 문자열)
+ * @param {object} settings - 사용자 커스터마이징 옵션 (margin이 null이면 4칸으로 자동 계산)
+ * @returns {QRCodeStyling} 생성된 QRCodeStyling 인스턴스
+ */
 function generate(data, settings = {}, type = "canvas") {
   const {
     errorCorrLvl = "Q",
     image,
-    margin = 0,
+    margin = null,
     shape = "square",
     imageOptions = {},
     dotsOptions = {},
@@ -469,6 +676,13 @@ function generate(data, settings = {}, type = "canvas") {
     height = 300,
   } = settings;
 
+  const moduleCount = getModuleCount(data, errorCorrLvl);
+  const marginPx = margin ?? getAutoMargin(moduleCount, { shape, width, height });
+  // 점 하나가 1px도 안 되면 라이브러리가 빈 이미지를 만들므로 미리 막는다
+  if ((Math.min(width, height) - marginPx * 2) / getSpanModules(moduleCount, shape) < 1) {
+    throw new Error("The canvas is too small.");
+  }
+
   const qrCode = new QRCodeStyling({
     width,
     height,
@@ -476,7 +690,7 @@ function generate(data, settings = {}, type = "canvas") {
     shape,
     data: toUtf8BinaryString(data),
     image,
-    margin,
+    margin: marginPx,
 
     qrOptions: {
       typeNumber: 0,
@@ -623,6 +837,7 @@ function makeQrSvgResponsive(container) {
  * innerHTML 초기화를 하지 않으므로 깜빡임이 없다.
  */
 function renderQrPreviewAuto(data, settings) {
+  const type = document.getElementById("qr-type-select").value;
   const holePunch = {
     dots: settings.dotsOptions?.color === "transparent",
     cornersSquare: settings.cornersSquareOptions?.color === "transparent",
@@ -650,38 +865,119 @@ function renderQrPreviewAuto(data, settings) {
   makeQrSvgResponsive(temp);
   const newEl = temp.firstElementChild;
   if (!newEl) return;
+  setQrAccessibleName(newEl, type);
   document.getElementById("qr-preview").replaceChildren(newEl);
+  document.querySelector(".stage").classList.remove("is-empty");
   currentQrCode = newQrCode;
+  currentQrData = data;
   const ratio = updateContrastWarning();
   updateDensityWarning(newQrCode, data);
-  updateStatusChip(ratio, settings);
+  updateStatusChips(ratio, settings, newQrCode);
   updatePreviewSize();
 }
 
+/** 스크린리더용 이름. 비밀번호 같은 내용이 읽히지 않도록 종류만 넣는다. */
+function setQrAccessibleName(el, type) {
+  el.setAttribute("role", "img");
+  el.setAttribute("aria-label", `${QR_TYPE_LABELS[type] || type} QR 코드 미리보기`);
+}
+
 /**
- * 경고가 하나도 없을 때 "인식 잘 돼요" 상태 칩을 보여준다.
- * 배경이 투명이면 대비를 계산할 수 없으므로 안내 칩을 대신 보여준다.
+ * 미리보기를 그린다. 만들 수 없으면 이전 QR을 지우고 이유를 보여준다.
+ * @returns {string | null} 실패했을 때 사용자에게 보여줄 문장
  */
-function updateStatusChip(ratio, settings) {
-  const chip = document.getElementById("qr-status-chip");
-  if (!chip) return;
+function tryRenderQrPreview(data, settings) {
+  try {
+    renderQrPreviewAuto(data, settings);
+    return null;
+  } catch (err) {
+    console.error(err);
+    const message = getGenerateErrorMessage(err);
+    resetQrPreview(message);
+    return message;
+  }
+}
+
+const PREVIEW_EMPTY_MESSAGE = "내용을 입력하면 여기에 QR이 바로 나타나요";
+let previewPlaceholder = null; // 처음 안내 요소. QR로 교체돼도 다시 쓰려고 시작할 때 잡아 둔다
+
+/** 미리보기를 안내 화면으로 되돌리고 상태 칩과 경고를 숨긴다. */
+function resetQrPreview(errorMessage = null) {
+  const previewEl = document.getElementById("qr-preview");
+  previewPlaceholder.classList.toggle("is-error", Boolean(errorMessage));
+  previewPlaceholder.querySelector("span").textContent = errorMessage || PREVIEW_EMPTY_MESSAGE;
+  if (previewPlaceholder.parentElement !== previewEl) {
+    previewEl.replaceChildren(previewPlaceholder);
+  }
+
+  document.querySelector(".stage").classList.add("is-empty");
+  document.getElementById("qr-status-chips").replaceChildren();
+  document.getElementById("qr-contrast-warning").style.display = "none";
+  document.getElementById("qr-density-warning").style.display = "none";
+  currentQrCode = null;
+  currentQrData = null;
+  currentHolePunchedSvg = null;
+  announceStatus(errorMessage || "");
+  updatePreviewSize();
+}
+
+/** 상태 문장이 실제로 바뀌었을 때만 스크린리더에 전달한다. */
+function announceStatus(message) {
+  const el = document.getElementById("qr-status-live");
+  if (el && el.textContent !== message) el.textContent = message;
+}
+
+/**
+ * 미리보기 아래 상태 칩을 갱신한다. 경고할 것이 하나도 없을 때만 초록 칩을 보여준다.
+ * 투명한 부분이 있으면 붙일 곳에 따라 결과가 달라지므로 안내 칩을 대신 보여준다.
+ */
+function updateStatusChips(ratio, settings, qrCode) {
   const contrastShown =
     document.getElementById("qr-contrast-warning").style.display !== "none";
   const densityShown =
     document.getElementById("qr-density-warning").style.display !== "none";
-  const bgTransparent = settings?.backgroundOptions?.color === "transparent";
+  const isTransparent = (options) => options?.color === "transparent";
+  const bgTransparent = isTransparent(settings.backgroundOptions);
+  const holePunched = [
+    settings.dotsOptions,
+    settings.cornersSquareOptions,
+    settings.cornersDotOptions,
+  ].some(isTransparent);
 
-  if (bgTransparent) {
-    chip.className = "status-chip status-info";
-    chip.textContent = "배경 없음 · 붙일 곳의 배경과 대비를 확인해 주세요";
-    chip.style.display = "";
-  } else if (!contrastShown && !densityShown) {
-    chip.className = "status-chip status-ok";
-    chip.textContent = `인식 잘 되는 QR이에요 · 대비 ${ratio.toFixed(1)}:1`;
-    chip.style.display = "";
-  } else {
-    chip.style.display = "none";
+  const chips = [];
+  if (holePunched) {
+    chips.push(["info", "구멍 뚫기 · 붙일 곳의 배경과 대비를 확인해 주세요"]);
+  } else if (bgTransparent) {
+    chips.push(["info", "배경 없음 · 붙일 곳의 배경과 대비를 확인해 주세요"]);
   }
+  if (isInvertedQr(settings)) {
+    chips.push(["warn", "점이 배경보다 밝아요 · 일부 스캐너에서 인식이 안 될 수 있어요"]);
+  }
+  if (
+    !bgTransparent &&
+    getQuietZoneModules(qrCode._qr.getModuleCount(), settings) < QUIET_ZONE_MODULES - 0.01
+  ) {
+    chips.push(["warn", "바깥 여백이 좁아요 · 어두운 배경에서는 인식이 안 될 수 있어요"]);
+  }
+
+  // 읽어 줄 문장에는 계속 바뀌는 숫자(대비, 바이트 수)를 넣지 않는다
+  const spoken = chips.map(([, text]) => text);
+  if (contrastShown) spoken.push("명도 대비가 낮아서 인식이 잘 안 될 수 있어요");
+  if (densityShown) spoken.push("내용이 많아 QR이 촘촘해요");
+  if (spoken.length === 0) {
+    chips.push(["ok", `인식 잘 되는 QR이에요 · 대비 ${ratio.toFixed(1)}:1`]);
+    spoken.push("인식 잘 되는 QR이에요");
+  }
+
+  document.getElementById("qr-status-chips").replaceChildren(
+    ...chips.map(([level, text]) => {
+      const chip = document.createElement("div");
+      chip.className = `status-chip status-${level}`;
+      chip.textContent = text;
+      return chip;
+    }),
+  );
+  announceStatus(spoken.join(". "));
 }
 
 /* ==================== 미리보기 보기 모드 (너비 기준 / 높이 기준 / 직접 조절) ==================== */
@@ -690,12 +986,12 @@ const PREVIEW_MANUAL_SIZE_KEY = "qr-preview-manual-size-v1";
 const PREVIEW_MANUAL_SIZE_DEFAULT = 320;
 
 function getPreviewViewMode() {
-  const v = localStorage.getItem(PREVIEW_VIEW_MODE_KEY);
+  const v = storageGet(PREVIEW_VIEW_MODE_KEY);
   return v === "width" || v === "manual" ? v : "height";
 }
 
 function setPreviewViewMode(mode) {
-  localStorage.setItem(PREVIEW_VIEW_MODE_KEY, mode);
+  storageSet(PREVIEW_VIEW_MODE_KEY, mode);
 }
 
 /**
@@ -703,12 +999,12 @@ function setPreviewViewMode(mode) {
  * height는 CSS aspect-ratio가 그대로 따라가게 둔다.
  */
 function getManualPreviewSize() {
-  const saved = Number(localStorage.getItem(PREVIEW_MANUAL_SIZE_KEY));
+  const saved = Number(storageGet(PREVIEW_MANUAL_SIZE_KEY));
   return saved > 0 ? saved : PREVIEW_MANUAL_SIZE_DEFAULT;
 }
 
 function saveManualPreviewSize(width) {
-  localStorage.setItem(PREVIEW_MANUAL_SIZE_KEY, String(Math.round(width)));
+  storageSet(PREVIEW_MANUAL_SIZE_KEY, String(Math.round(width)));
 }
 
 /** 저장되어 있던(또는 기본) 폭을 #qr-preview에 인라인 width로 적용 (height는 aspect-ratio가 계산) */
@@ -716,6 +1012,10 @@ function applyManualPreviewSize() {
   const previewEl = document.getElementById("qr-preview");
   previewEl.style.width = `${getManualPreviewSize()}px`;
   previewEl.style.removeProperty("height");
+}
+
+function isMobileLayout() {
+  return window.matchMedia("(max-width: 899px)").matches;
 }
 
 function outerHeight(el) {
@@ -736,6 +1036,7 @@ function outerHeight(el) {
 function updatePreviewSize() {
   const previewEl = document.getElementById("qr-preview");
   if (!previewEl) return;
+  if (isMobileLayout()) return; // 모바일은 editor.css가 고정된 작은 미리보기로 보여준다
   const mode = getPreviewViewMode();
   if (mode === "manual") return;
   if (mode !== "height") {
@@ -754,13 +1055,11 @@ function updatePreviewSize() {
     if (child === previewEl) return;
     othersH += outerHeight(child) + gap;
   });
-  const isMobile = window.matchMedia("(max-width: 899px)").matches;
-  const availH = isMobile
-    ? window.innerHeight * 0.55
-    : stage.clientHeight -
-      parseFloat(cs.paddingTop) -
-      parseFloat(cs.paddingBottom) -
-      othersH;
+  const availH =
+    stage.clientHeight -
+    parseFloat(cs.paddingTop) -
+    parseFloat(cs.paddingBottom) -
+    othersH;
   const size = Math.max(160, Math.floor(Math.min(availW, availH)));
   previewEl.style.width = `${size}px`;
   previewEl.style.height = `${size}px`;
@@ -803,7 +1102,7 @@ function initManualPreviewResizeObserver() {
   if (!previewEl || typeof ResizeObserver === "undefined") return;
 
   const observer = new ResizeObserver((entries) => {
-    if (getPreviewViewMode() !== "manual") return;
+    if (getPreviewViewMode() !== "manual" || isMobileLayout()) return;
     const entry = entries[0];
     const box = entry.borderBoxSize?.[0];
     const width = box ? box.inlineSize : entry.contentRect.width;
@@ -930,6 +1229,20 @@ function syncColorModeVisibility(prefix) {
   fields.style.display = select.value === "custom" ? "" : "none";
 }
 
+/** 바깥 여백(px). 비어 있으면 null = 4칸으로 자동 계산. */
+function readMargin() {
+  const raw = document.getElementById("margin-input").value.trim();
+  return raw === "" ? null : Math.max(0, Number(raw));
+}
+
+const LOGO_SIZE_MAX = 0.5;
+
+/** 로고 크기를 0~0.5로 제한한다. (HTML의 max는 직접 입력한 값을 막지 않는다) */
+function clampLogoSize(value) {
+  const size = Number(value);
+  return Number.isFinite(size) ? Math.min(LOGO_SIZE_MAX, Math.max(0, size)) : 0;
+}
+
 /**
  * 디자인 설정 영역의 모든 입력값을 읽어서 generate()에 넘길 settings 객체로 변환
  */
@@ -1031,13 +1344,13 @@ function collectSettingsFromForm() {
   return {
     errorCorrLvl: document.getElementById("error-corr-select").value,
     image,
-    margin: Number(document.getElementById("margin-input").value),
+    margin: readMargin(),
     shape: document.getElementById("shape-select").value,
     width: Number(document.getElementById("width-input").value),
     height: Number(document.getElementById("height-input").value),
 
     imageOptions: {
-      imageSize: Number(document.getElementById("image-size-input").value),
+      imageSize: clampLogoSize(document.getElementById("image-size-input").value),
       margin: Number(document.getElementById("image-margin-input").value),
     },
 
@@ -1060,15 +1373,15 @@ function applySettingsToForm(settings) {
     true;
   document.getElementById("logo-url-area").style.display = "";
   document.getElementById("logo-upload-area").style.display = "none";
-  logoDataUrl = null;
-  document.getElementById("logo-file-preview").style.display = "none";
-  document.getElementById("margin-input").value = settings.margin ?? 0;
+  setUploadedLogo(null);
+  document.getElementById("margin-input").value = settings.margin ?? "";
   document.getElementById("shape-select").value = settings.shape ?? "square";
   document.getElementById("width-input").value = settings.width ?? 300;
   document.getElementById("height-input").value = settings.height ?? 300;
 
-  document.getElementById("image-size-input").value =
-    settings.imageOptions?.imageSize ?? 0.4;
+  document.getElementById("image-size-input").value = clampLogoSize(
+    settings.imageOptions?.imageSize ?? 0.4,
+  );
   document.getElementById("image-margin-input").value =
     settings.imageOptions?.margin ?? 0;
 
@@ -1150,19 +1463,41 @@ function scheduleAutoPreview() {
   autoPreviewTimer = setTimeout(() => {
     const type = document.getElementById("qr-type-select").value;
     const data = buildDataString(type, { silent: true });
-    if (!data) return;
-    const settings = collectSettingsFromForm();
-    renderQrPreviewAuto(data, settings);
+    if (!data) {
+      resetQrPreview(findInputProblem(type)?.message);
+      return;
+    }
+    tryRenderQrPreview(data, collectSettingsFromForm());
   }, 500);
 
   autoHistoryTimer = setTimeout(() => {
     if (suppressHistoryRecord) return;
     const type = document.getElementById("qr-type-select").value;
     const data = buildDataString(type, { silent: true });
-    if (!data) return;
-    const settings = collectSettingsFromForm();
-    recordHistoryEntry(type, data, settings);
+    // 실제로 만들어진 QR만 기록한다
+    if (!data || data !== currentQrData) return;
+    recordHistoryEntry(type, data, collectSettingsFromForm());
   }, 2000);
+}
+
+/**
+ * 다운로드·복사·전체화면 버튼을 눌렀을 때: 지금 입력값으로 미리보기를 새로 그리고
+ * 기록에 남긴다. 만들 수 없으면 이유를 알려준다.
+ * @returns {{type: string, data: string, settings: object} | null}
+ */
+function prepareCurrentQr() {
+  const type = document.getElementById("qr-type-select").value;
+  const data = buildDataString(type);
+  if (!data) return null;
+
+  const settings = collectSettingsFromForm();
+  const error = tryRenderQrPreview(data, settings);
+  if (error) {
+    showAlert(error, "QR을 만들지 못했어요");
+    return null;
+  }
+  recordHistoryEntry(type, data, settings, { finished: true });
+  return { type, data, settings };
 }
 
 /**
@@ -1187,12 +1522,7 @@ function updateExportTransparentNote() {
  * "내보내기" 버튼 클릭 시: 현재 입력값/스타일로 QR을 갱신한 뒤 다운로드 모달을 띔
  */
 function openExportModal() {
-  const type = document.getElementById("qr-type-select").value;
-  const data = buildDataString(type);
-  if (!data) return;
-
-  const settings = collectSettingsFromForm();
-  renderQrPreviewAuto(data, settings); // 내부에서 updateContrastWarning()/updateDensityWarning() 호출됨
+  if (!prepareCurrentQr()) return;
 
   // 내보내기 모달에도 동일한 대비 경고 표시
   const ratio = computeMinContrastRatio();
@@ -1204,24 +1534,65 @@ function openExportModal() {
   updateExportTransparentNote();
   syncFormatButtons();
 
-  document.getElementById("export-modal").style.display = "flex";
+  openModal("export-modal", closeExportModal, "modal-close-btn");
 }
 
 function closeExportModal() {
-  document.getElementById("export-modal").style.display = "none";
+  closeModal("export-modal");
 }
 
 function openPatchNotesModal() {
-  document.getElementById("patch-notes-modal").style.display = "flex";
+  // 본문에 포커스를 둬서 방향키로 바로 스크롤할 수 있게 한다
+  openModal("patch-notes-modal", closePatchNotesModal, "patch-notes-content");
 }
 
 function closePatchNotesModal() {
-  document.getElementById("patch-notes-modal").style.display = "none";
+  closeModal("patch-notes-modal");
+}
+
+/* ---------- 창 공통 처리 (포커스 가두기, ESC, 포커스 되돌리기) ---------- */
+let activeModal = null;
+
+function openModal(id, close, initialFocusId) {
+  const el = document.getElementById(id);
+  activeModal = { id, el, close, lastFocus: document.activeElement };
+  el.style.display = "flex";
+  document.getElementById(initialFocusId).focus();
+}
+
+function closeModal(id) {
+  document.getElementById(id).style.display = "none";
+  if (activeModal?.id !== id) return;
+  const { lastFocus } = activeModal;
+  activeModal = null;
+  lastFocus?.focus?.({ preventScroll: true });
 }
 
 /**
- * 모달의 "다운로드" 버튼 클릭 시: 선택한 확장자로 현재 QR 코드 다운로드
+ * Tab을 눌렀을 때 container 안에서만 포커스가 돌게 한다.
+ * 가운데에서는 브라우저 기본 동작을 그대로 쓰고, 양 끝에서만 반대쪽으로 보낸다.
  */
+function trapTabKey(event, container) {
+  const items = [
+    ...container.querySelectorAll(
+      'button, a[href], input, select, textarea, summary, [tabindex="0"]',
+    ),
+  ].filter((el) => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0);
+  if (!items.length) return;
+
+  const first = items[0];
+  const last = items[items.length - 1];
+  const current = document.activeElement;
+  const outside = !container.contains(current);
+  if (event.shiftKey && (outside || current === first)) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (outside || current === last)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 function triggerBlobDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -1242,6 +1613,14 @@ function loadImageFromUrl(src) {
   });
 }
 
+/** 화면용 접근성 속성(role, aria-label)을 뺀 svg 문자열 */
+function serializeSvg(el) {
+  const clone = el.cloneNode(true);
+  clone.removeAttribute("role");
+  clone.removeAttribute("aria-label");
+  return new XMLSerializer().serializeToString(clone);
+}
+
 /**
  * 도트 구멍 뚫기가 적용된 svg는 qr-code-styling의 기본 download()로 내보내면
  * 구멍이 사라진 채(내부적으로 옵션만 보고 svg를 다시 그리기 때문) 저장되므로,
@@ -1249,7 +1628,7 @@ function loadImageFromUrl(src) {
  * 내보낸다.
  */
 async function downloadMaskedSvg({ el, width, height }, extension) {
-  const svgString = new XMLSerializer().serializeToString(el);
+  const svgString = serializeSvg(el);
 
   if (extension === "svg") {
     triggerBlobDownload(
@@ -1282,6 +1661,7 @@ async function downloadMaskedSvg({ el, width, height }, extension) {
   }
 }
 
+/** 모달의 "다운로드" 버튼 클릭 시: 선택한 확장자로 현재 QR 코드 다운로드 */
 function downloadQrCode() {
   if (!currentQrCode) {
     showAlert("먼저 QR 코드를 생성해주세요.");
@@ -1302,14 +1682,139 @@ const STYLE_PRESETS_KEY = "qrgen-style-presets";
 
 function getStylePresets() {
   try {
-    return JSON.parse(localStorage.getItem(STYLE_PRESETS_KEY) || "{}");
+    return JSON.parse(storageGet(STYLE_PRESETS_KEY) || "{}") || {};
   } catch {
     return {};
   }
 }
 
+/** @returns {boolean} 저장에 성공했으면 true */
 function saveStylePresets(presets) {
-  localStorage.setItem(STYLE_PRESETS_KEY, JSON.stringify(presets));
+  return saveWithLogos(STYLE_PRESETS_KEY, (pack) =>
+    Object.fromEntries(Object.entries(presets).map(([name, settings]) => [name, pack(settings)])),
+  );
+}
+
+/* ---------- 로고 저장 ---------- */
+/*
+ * 로고 이미지는 용량이 커서 기록·스타일마다 넣으면 저장 공간이 금방 찬다.
+ * 그래서 줄인 로고를 LOGO_STORE_KEY에 한 번만 저장하고, 기록·스타일의
+ * settings.image에는 "qrgen-logo:<id>"만 남긴다. 아무도 안 쓰는 로고는 지운다.
+ */
+const LOGO_STORE_KEY = "qrgen-logos";
+const LOGO_REF_PREFIX = "qrgen-logo:";
+const LOGO_COMPACT_SIZE = 512; // px
+const LOGO_KEEP_ORIGINAL_LENGTH = 40000; // 이보다 작은 로고는 줄이지 않는다
+
+function getLogoStore() {
+  try {
+    return JSON.parse(storageGet(LOGO_STORE_KEY) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function hashString(str) {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 2654435761);
+    h2 = Math.imul(h2 ^ code, 1597334677);
+  }
+  return `${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}${str.length.toString(36)}`;
+}
+
+/** settings의 로고를 store에 넣고, 참조만 남긴 settings를 돌려준다. */
+function packLogo(settings, store) {
+  if (!settings?.image?.startsWith("data:")) return settings;
+  const image =
+    settings.image === logoDataUrl && logoCompactDataUrl ? logoCompactDataUrl : settings.image;
+  const id = hashString(image);
+  store[id] = image;
+  return { ...settings, image: LOGO_REF_PREFIX + id };
+}
+
+/** packLogo의 반대: 참조를 실제 로고 이미지로 되돌린다. */
+function unpackLogo(settings) {
+  if (!settings?.image?.startsWith(LOGO_REF_PREFIX)) return settings;
+  return { ...settings, image: getLogoStore()[settings.image.slice(LOGO_REF_PREFIX.length)] };
+}
+
+/**
+ * 로고를 따로 떼어 저장하면서 key에 값을 저장한다. 실패하면 이전 값을 그대로 둔다.
+ * @param {(pack: (settings: object) => object) => any} buildValue
+ * @returns {boolean} 브라우저에 저장했으면 true
+ */
+function saveWithLogos(key, buildValue) {
+  const store = getLogoStore();
+  const logoCount = Object.keys(store).length;
+  const json = JSON.stringify(buildValue((settings) => packLogo(settings, store)));
+  const hasNewLogo = Object.keys(store).length !== logoCount;
+  const previous = storageGet(key);
+
+  let ok = !hasNewLogo || storageSet(LOGO_STORE_KEY, JSON.stringify(store));
+  if (ok || lastStorageError === "blocked") {
+    ok = storageSet(key, json);
+  } else if (storageSet(key, json)) {
+    // 로고를 기록마다 넣던 예전 데이터로 가득 찬 경우: 기록부터 줄이면 자리가 생긴다
+    ok = storageSet(LOGO_STORE_KEY, JSON.stringify(store));
+    if (!ok) storageSet(key, previous ?? "null");
+    if (!ok) lastStorageError = "full";
+  }
+
+  const error = lastStorageError;
+  removeUnusedLogos();
+  lastStorageError = error;
+  return ok;
+}
+
+function removeUnusedLogos() {
+  const store = getLogoStore();
+  const used = new Set(
+    [...getHistory().map((entry) => entry.settings), ...Object.values(getStylePresets())]
+      .map((settings) => settings?.image)
+      .filter((image) => image?.startsWith(LOGO_REF_PREFIX))
+      .map((image) => image.slice(LOGO_REF_PREFIX.length)),
+  );
+  const unused = Object.keys(store).filter((id) => !used.has(id));
+  if (!unused.length) return;
+  unused.forEach((id) => delete store[id]);
+  storageSet(LOGO_STORE_KEY, JSON.stringify(store));
+}
+
+/** 저장용으로 로고를 줄인다. 줄일 수 없으면 원본을 그대로 돌려준다. */
+async function compactLogo(dataUrl) {
+  if (dataUrl.length <= LOGO_KEEP_ORIGINAL_LENGTH) return dataUrl;
+  try {
+    const img = await loadImageFromUrl(dataUrl);
+    const longSide = Math.max(img.naturalWidth, img.naturalHeight);
+    if (!longSide) return dataUrl;
+    const scale = Math.min(1, LOGO_COMPACT_SIZE / longSide);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+    // webp를 못 만드는 브라우저(Safari)는 toDataURL이 png를 돌려주므로 셋 중 가장 작은 걸 고른다
+    const candidates = [dataUrl, canvas.toDataURL("image/webp", 0.85), canvas.toDataURL("image/png")];
+    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    let opaque = true;
+    for (let i = 3; i < data.length && opaque; i += 4) opaque = data[i] === 255;
+    if (opaque) candidates.push(canvas.toDataURL("image/jpeg", 0.85));
+    return candidates.reduce((a, b) => (b.length < a.length ? b : a));
+  } catch {
+    return dataUrl;
+  }
+}
+
+/** 업로드한 로고를 바꾸고 썸네일을 맞춘다. dataUrl이 null이면 제거한다. */
+function setUploadedLogo(dataUrl, compactDataUrl = null) {
+  logoDataUrl = dataUrl;
+  logoCompactDataUrl = compactDataUrl;
+  if (dataUrl) document.getElementById("logo-file-thumb").src = dataUrl;
+  document.getElementById("logo-file-preview").style.display = dataUrl ? "flex" : "none";
 }
 
 function refreshPresetSelect() {
@@ -1343,10 +1848,18 @@ function saveCurrentStylePreset() {
 
   const presets = getStylePresets();
   presets[name] = collectSettingsFromForm();
-  saveStylePresets(presets);
+  const saved = saveStylePresets(presets);
+  if (!saved && lastStorageError === "full") {
+    showAlert(getStorageErrorMessage(), "스타일을 저장하지 못했어요");
+    return;
+  }
   refreshPresetSelect();
   document.getElementById("preset-select").value = name;
   nameInput.value = "";
+  if (!saved) {
+    showAlert(getStorageErrorMessage(), "스타일을 계속 보관할 수 없어요");
+    return;
+  }
   showToast(`"${name}" 스타일을 저장했어요.`);
 }
 
@@ -1362,7 +1875,7 @@ function loadSelectedStylePreset() {
   const preset = presets[name];
   if (!preset) return;
 
-  applySettingsToForm(preset);
+  applySettingsToForm(unpackLogo(preset));
   scheduleAutoPreview();
 }
 
@@ -1410,7 +1923,7 @@ function initTheme() {
   window
     .matchMedia("(prefers-color-scheme: dark)")
     .addEventListener("change", (e) => {
-      if (!localStorage.getItem(THEME_KEY)) {
+      if (!storageGet(THEME_KEY)) {
         applyTheme(e.matches ? "dark" : "light", false);
       }
     });
@@ -1420,7 +1933,7 @@ function applyTheme(theme, save = true) {
   document.documentElement.setAttribute("data-theme", theme);
   if (typeof Coloris !== "undefined") Coloris({ themeMode: theme });
   if (save) {
-    localStorage.setItem(THEME_KEY, theme);
+    storageSet(THEME_KEY, theme);
   }
   updateThemeBtn(theme);
 }
@@ -1445,52 +1958,53 @@ function toggleTheme() {
 }
 
 function getHistoryMaxItems() {
-  const v = parseInt(localStorage.getItem(HISTORY_MAX_KEY), 10);
+  const v = parseInt(storageGet(HISTORY_MAX_KEY), 10);
   return isNaN(v) || v < 1 ? HISTORY_MAX_DEFAULT : v;
 }
 
 function setHistoryMaxItems(value) {
-  localStorage.setItem(HISTORY_MAX_KEY, String(value));
+  storageSet(HISTORY_MAX_KEY, String(value));
 }
 
 function getHistoryPageSize() {
-  const v = parseInt(localStorage.getItem(HISTORY_PAGE_SIZE_KEY), 10);
+  const v = parseInt(storageGet(HISTORY_PAGE_SIZE_KEY), 10);
   return isNaN(v) || v < 1 ? HISTORY_PAGE_SIZE_DEFAULT : v;
 }
 
 function setHistoryPageSize(value) {
-  localStorage.setItem(HISTORY_PAGE_SIZE_KEY, String(value));
+  storageSet(HISTORY_PAGE_SIZE_KEY, String(value));
 }
 
 function getHistoryEnabled() {
-  const v = localStorage.getItem(HISTORY_ENABLED_KEY);
+  const v = storageGet(HISTORY_ENABLED_KEY);
   return v === null ? true : v === "true"; // 기본값: 사용
 }
 
 function setHistoryEnabled(value) {
-  localStorage.setItem(HISTORY_ENABLED_KEY, String(value));
+  storageSet(HISTORY_ENABLED_KEY, String(value));
 }
 
 function getPrivacySettings() {
   try {
-    return JSON.parse(localStorage.getItem(HISTORY_PRIVACY_KEY) || "{}");
+    return JSON.parse(storageGet(HISTORY_PRIVACY_KEY) || "{}");
   } catch {
     return {};
   }
 }
 
 function setPrivacySettings(settings) {
-  localStorage.setItem(HISTORY_PRIVACY_KEY, JSON.stringify(settings));
+  storageSet(HISTORY_PRIVACY_KEY, JSON.stringify(settings));
 }
 
 function getHistory() {
   try {
-    return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+    return JSON.parse(storageGet(HISTORY_KEY) || "[]") || [];
   } catch {
     return [];
   }
 }
 
+/** @returns {boolean} 저장에 성공했으면 true */
 function saveHistory(list) {
   const max = getHistoryMaxItems();
   let trimmed = [...list];
@@ -1511,7 +2025,9 @@ function saveHistory(list) {
     }
   }
 
-  localStorage.setItem(HISTORY_KEY, JSON.stringify(trimmed));
+  return saveWithLogos(HISTORY_KEY, (pack) =>
+    trimmed.map((entry) => ({ ...entry, settings: pack(entry.settings) })),
+  );
 }
 
 /**
@@ -1542,24 +2058,61 @@ function buildHistoryFieldsSnapshot(type) {
   });
 }
 
-function recordHistoryEntry(type, data, settings) {
-  if (!getHistoryEnabled() || suppressHistoryRecord) return;
+/*
+ * 지금 편집 중인 QR이 어느 기록인지 기억해 둔다. 입력하는 동안에는 같은 기록을
+ * 갱신하고, 다운로드·복사·전체화면으로 한 번 쓴(finished) 뒤에 내용이 바뀌면
+ * 새 기록을 만든다. 디자인만 바뀌면 언제나 기존 기록을 갱신한다.
+ */
+let historySession = { entryId: null, type: null, data: null, finished: false };
+let historyFailureNotified = false;
 
-  const disallowed = typeHasDisallowedSensitiveField(type);
+function recordHistoryEntry(type, data, settings, { finished = false } = {}) {
+  if (!getHistoryEnabled()) return;
 
+  const history = getHistory();
+  const previous =
+    historySession.type === type
+      ? history.find((entry) => entry.id === historySession.entryId)
+      : undefined;
+  const sameContent = Boolean(previous) && historySession.data === data;
+  const sameDesign =
+    sameContent &&
+    JSON.stringify(previous.settings) === JSON.stringify(packLogo(settings, {}));
+
+  if (sameDesign) {
+    historySession.finished ||= finished;
+    return;
+  }
+
+  // 즐겨찾기한 기록은 일부러 남겨 둔 것이므로 덮어쓰지 않는다
+  const canUpdate =
+    Boolean(previous) && !previous.favorite && (sameContent || !historySession.finished);
   const entry = {
-    id: Date.now(),
+    id: canUpdate ? previous.id : Date.now(),
     type,
     createdAt: new Date().toISOString(),
     fields: buildHistoryFieldsSnapshot(type),
-    data: disallowed ? null : data,
+    data: typeHasDisallowedSensitiveField(type) ? null : data,
     settings,
     favorite: false,
   };
 
-  const history = getHistory();
-  history.push(entry);
-  saveHistory(history);
+  const next = canUpdate ? history.filter((item) => item.id !== previous.id) : history;
+  if (!saveHistory([...next, entry]) && lastStorageError === "full") {
+    // 기록은 못 남겨도 QR은 계속 만들 수 있으므로 한 번만 알려준다
+    if (!historyFailureNotified) {
+      historyFailureNotified = true;
+      showToast("저장 공간이 부족해서 기록을 남기지 못했어요. 오래된 기록을 지워 주세요.");
+    }
+    return;
+  }
+  historyFailureNotified = false;
+  historySession = {
+    entryId: entry.id,
+    type,
+    data,
+    finished: finished || (canUpdate && sameContent && historySession.finished),
+  };
   renderHistoryList();
 }
 
@@ -1607,7 +2160,7 @@ function loadHistoryEntry(id) {
 
   document.getElementById("qr-type-select").value = entry.type;
   syncTypeFields();
-  localStorage.setItem(LAST_QR_TYPE_KEY, entry.type);
+  storageSet(LAST_QR_TYPE_KEY, entry.type);
 
   const defs = TYPE_FIELD_DEFS[entry.type] || [];
   defs.forEach((def, index) => {
@@ -1628,7 +2181,15 @@ function loadHistoryEntry(id) {
     }
   });
 
-  applySettingsToForm(entry.settings);
+  applySettingsToForm(unpackLogo(entry.settings));
+
+  // 불러온 기록에서 디자인만 바꾸면 그 기록을 갱신하고, 내용을 바꾸면 새로 기록한다
+  historySession = {
+    entryId: entry.id,
+    type: entry.type,
+    data: buildDataString(entry.type, { silent: true }),
+    finished: true,
+  };
 
   suppressHistoryRecord = true;
   clearTimeout(autoHistoryTimer);
@@ -1687,8 +2248,10 @@ function renderHistoryList() {
       try {
         const thumbQr = generate(entry.data, {
           ...entry.settings,
-          width: 45,
-          height: 45,
+          // 45px로 만들면 내용이 많은 QR은 점이 1px보다 작아져서, 크게 만들고 CSS로 줄인다
+          width: 180,
+          height: 180,
+          margin: 0,
           image: undefined,
         });
         const tempDiv = document.createElement("div");
@@ -1786,6 +2349,7 @@ function renderHistoryList() {
   prevBtn.type = "button";
   prevBtn.className = "history-page-btn";
   prevBtn.textContent = "‹";
+  prevBtn.setAttribute("aria-label", "이전 페이지");
   prevBtn.disabled = historyCurrentPage <= 1;
   prevBtn.addEventListener("click", () => {
     historyCurrentPage--;
@@ -1800,6 +2364,7 @@ function renderHistoryList() {
   nextBtn.type = "button";
   nextBtn.className = "history-page-btn";
   nextBtn.textContent = "›";
+  nextBtn.setAttribute("aria-label", "다음 페이지");
   nextBtn.disabled = historyCurrentPage >= totalPages;
   nextBtn.addEventListener("click", () => {
     historyCurrentPage++;
@@ -1808,6 +2373,7 @@ function renderHistoryList() {
 
   const pageSizeInput = document.createElement("input");
   pageSizeInput.type = "number";
+  pageSizeInput.setAttribute("aria-label", "페이지당 기록 개수");
   pageSizeInput.className = "history-page-size-input";
   pageSizeInput.value = pageSize;
   pageSizeInput.min = 1;
@@ -1840,7 +2406,7 @@ const DESIGN_DEFAULTS = {
   "shape-select": "square",
   "width-input": "300",
   "height-input": "300",
-  "margin-input": "0",
+  "margin-input": "", // 비어 있으면 4칸으로 자동 계산
   "error-corr-select": "Q",
   "logo-url-input": "",
   "image-size-input": "0.4",
@@ -1852,14 +2418,14 @@ const DESIGN_DEFAULTS = {
   "dots-gradient-type-select": "linear",
   "dots-gradient-rotation-input": "0",
   "dots-gradient-color1-input": "#000000",
-  "dots-gradient-color2-input": "#ffffff",
+  "dots-gradient-color2-input": "#2563eb",
   "bg-transparent-toggle": false,
   "bg-color-input": "#ffffff",
   "bg-gradient-toggle": false,
   "bg-gradient-type-select": "linear",
   "bg-gradient-rotation-input": "0",
   "bg-gradient-color1-input": "#ffffff",
-  "bg-gradient-color2-input": "#000000",
+  "bg-gradient-color2-input": "#dbeafe",
   "corners-square-color-mode-select": "follow-dots",
   "corners-square-color-input": "#000000",
   "corners-square-type-select": "",
@@ -1867,7 +2433,7 @@ const DESIGN_DEFAULTS = {
   "corners-square-gradient-type-select": "linear",
   "corners-square-gradient-rotation-input": "0",
   "corners-square-gradient-color1-input": "#000000",
-  "corners-square-gradient-color2-input": "#ffffff",
+  "corners-square-gradient-color2-input": "#2563eb",
   "corners-dot-color-mode-select": "follow-dots",
   "corners-dot-color-input": "#000000",
   "corners-dot-type-select": "",
@@ -1875,7 +2441,7 @@ const DESIGN_DEFAULTS = {
   "corners-dot-gradient-type-select": "linear",
   "corners-dot-gradient-rotation-input": "0",
   "corners-dot-gradient-color1-input": "#000000",
-  "corners-dot-gradient-color2-input": "#ffffff",
+  "corners-dot-gradient-color2-input": "#2563eb",
 };
 
 function initDesignResetButtons() {
@@ -1998,51 +2564,77 @@ function initAccordions() {
   });
 }
 
-/* ==================== 브라우저 호환성 경고 ==================== */
+/* ==================== 브라우저 안내 ==================== */
 
-const BROWSER_WARNING_DISMISSED_KEY = "qrgen-browser-warning-dismissed";
+const BROWSER_NOTICE_DISMISSED_KEY = "qrgen-browser-notice-dismissed";
 
-function isChromeBrowser() {
-  const ua = navigator.userAgent;
-  // CriOS = Chrome on iOS
-  if (/CriOS\//.test(ua)) return true;
-  // Chrome on desktop/Android: "Chrome/" 있고 Edge·Opera·Samsung 아님
-  return (
-    /Chrome\//.test(ua) &&
-    !/Edg\//.test(ua) &&
-    !/OPR\//.test(ua) &&
-    !/SamsungBrowser\//.test(ua)
+/** 메신저·SNS 앱 안에서 열린 브라우저면 앱 이름을, 아니면 null을 돌려준다. */
+function detectInAppBrowser(ua) {
+  const apps = [
+    [/KAKAOTALK/i, "카카오톡"],
+    [/NAVER\(inapp/i, "네이버 앱"],
+    [/DaumApps/i, "다음 앱"],
+    [/Instagram/i, "인스타그램"],
+    [/FBAN|FBAV/, "페이스북"],
+    [/\bLine\//, "라인"],
+  ];
+  return apps.find(([pattern]) => pattern.test(ua))?.[1] ?? null;
+}
+
+/** 이 사이트에 꼭 필요한데 브라우저에 없는 기능이 있는지 확인한다. */
+function lacksRequiredFeatures() {
+  return !(
+    typeof TextEncoder !== "undefined" &&
+    typeof URL !== "undefined" &&
+    typeof URL.createObjectURL === "function" &&
+    typeof HTMLCanvasElement.prototype.toBlob === "function" &&
+    "download" in HTMLAnchorElement.prototype
   );
 }
 
-function initBrowserWarning() {
-  if (isChromeBrowser()) return;
-  if (localStorage.getItem(BROWSER_WARNING_DISMISSED_KEY) === "true") return;
+/** 외부 브라우저로 여는 링크. 만들 수 없는 환경이면 null. */
+function getExternalBrowserUrl(ua) {
+  const currentUrl = window.location.href;
+  if (/KAKAOTALK/i.test(ua)) {
+    return `kakaotalk://web/openExternal?url=${encodeURIComponent(currentUrl)}`;
+  }
+  if (/Android/.test(ua)) {
+    const scheme = window.location.protocol.replace(":", "");
+    return `intent://${currentUrl.replace(/^https?:\/\//, "")}#Intent;scheme=${scheme};end`;
+  }
+  return null;
+}
+
+/** 브라우저 이름이 아니라, 실제로 문제가 될 수 있는 환경일 때만 안내한다. */
+function initBrowserNotice() {
+  const ua = navigator.userAgent;
+  const appName = detectInAppBrowser(ua);
+  if (!appName && !lacksRequiredFeatures()) return;
+  if (storageGet(BROWSER_NOTICE_DISMISSED_KEY) === "true") return;
+
+  const openLink = document.getElementById("browser-warning-open-link");
+  const externalUrl = appName ? getExternalBrowserUrl(ua) : null;
+  if (externalUrl) openLink.href = externalUrl;
+  else openLink.hidden = true;
+
+  document.getElementById("browser-warning-title").textContent = appName
+    ? `${appName} 안에서 열려 있어요.`
+    : "이 브라우저에는 필요한 기능이 없어요.";
+  document.getElementById("browser-warning-text").textContent = !appName
+    ? "다운로드가 안 될 수 있으니 브라우저를 최신 버전으로 업데이트해 주세요."
+    : externalUrl
+      ? "다운로드나 복사가 안 되면 다른 브라우저로 열어 주세요."
+      : "다운로드나 복사가 안 되면 앱 메뉴에서 Safari 같은 외부 브라우저로 열어 주세요.";
 
   const warningEl = document.getElementById("browser-warning");
   warningEl.style.display = "";
   updatePreviewSize();
 
-  // 플랫폼별 Chrome으로 열기 링크 설정
-  const currentUrl = window.location.href;
-  const chromeLink = document.getElementById("browser-warning-chrome-link");
-  const ua = navigator.userAgent;
-
-  if (/iPhone|iPad|iPod/.test(ua)) {
-    chromeLink.href = `googlechrome://navigate?url=${encodeURIComponent(currentUrl)}`;
-  } else if (/Android/.test(ua)) {
-    const host = currentUrl.replace(/^https?:\/\//, "");
-    chromeLink.href = `intent://${host}#Intent;scheme=https;package=com.android.chrome;end`;
-  } else {
-    // 데스크톱: 원클릭으로 열 수 없으므로 링크 숨김
-    chromeLink.style.display = "none";
-  }
-
   document
     .getElementById("browser-warning-close")
     .addEventListener("click", () => {
       if (document.getElementById("browser-warning-noshow").checked) {
-        localStorage.setItem(BROWSER_WARNING_DISMISSED_KEY, "true");
+        storageSet(BROWSER_NOTICE_DISMISSED_KEY, "true");
       }
       warningEl.style.display = "none";
       updatePreviewSize();
@@ -2051,24 +2643,25 @@ function initBrowserWarning() {
 
 // DOM 로드 후 이벤트 연결
 document.addEventListener("DOMContentLoaded", () => {
+  previewPlaceholder = document.querySelector("#qr-preview .qr-placeholder");
   initTheme();
   document
     .getElementById("theme-toggle")
     .addEventListener("click", toggleTheme);
 
-  initBrowserWarning();
+  initBrowserNotice();
   initAccordions();
   initDesignResetButtons();
 
   // 마지막으로 사용한 QR 유형 복원
-  const savedType = localStorage.getItem(LAST_QR_TYPE_KEY) || "url";
+  const savedType = storageGet(LAST_QR_TYPE_KEY) || "url";
   const typeSelect = document.getElementById("qr-type-select");
   typeSelect.value = savedType;
   syncTypeFields();
 
   typeSelect.addEventListener("change", (e) => {
     syncTypeFields();
-    localStorage.setItem(LAST_QR_TYPE_KEY, e.target.value);
+    storageSet(LAST_QR_TYPE_KEY, e.target.value);
     updatePreviewSize();
   });
 
@@ -2225,16 +2818,17 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("logo-file-input").addEventListener("change", (e) => {
     const file = e.target.files[0];
     if (!file) {
-      logoDataUrl = null;
-      document.getElementById("logo-file-preview").style.display = "none";
+      setUploadedLogo(null);
       scheduleAutoPreview();
       return;
     }
     const reader = new FileReader();
-    reader.onload = (ev) => {
-      logoDataUrl = ev.target.result;
-      document.getElementById("logo-file-thumb").src = logoDataUrl;
-      document.getElementById("logo-file-preview").style.display = "flex";
+    reader.onload = async (ev) => {
+      const original = ev.target.result;
+      const compact = await compactLogo(original);
+      // 줄이는 사이에 다른 파일을 골랐거나 제거했으면 버린다
+      if (e.target.files[0] !== file) return;
+      setUploadedLogo(original, compact);
       scheduleAutoPreview();
     };
     reader.readAsDataURL(file);
@@ -2242,14 +2836,20 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // 로고 이미지 제거 버튼
   document.getElementById("logo-file-clear").addEventListener("click", () => {
-    logoDataUrl = null;
     document.getElementById("logo-file-input").value = "";
-    document.getElementById("logo-file-preview").style.display = "none";
+    setUploadedLogo(null);
     scheduleAutoPreview();
+  });
+
+  // 로고 크기: 범위를 벗어난 값을 입력하면 칸에도 실제로 쓰이는 값을 보여준다
+  document.getElementById("image-size-input").addEventListener("change", (e) => {
+    e.target.value = clampLogoSize(e.target.value);
   });
 
   // 새 편집 화면(레일 메뉴, 타일, 견본, 전체화면 등)
   initEditorUi();
+
+  if (typeof QRCodeStyling === "undefined") resetQrPreview(getGenerateErrorMessage());
 });
 
 /* ==================== 새 편집 화면 UI (v2 레이아웃) ==================== */
@@ -2314,20 +2914,19 @@ function setFieldValue(id, value) {
 function switchEditorTab(tab, { scroll = false } = {}) {
   document.querySelectorAll(".rail-btn").forEach((btn) => {
     const on = btn.dataset.tab === tab;
-    btn.classList.toggle("is-active", on);
-    btn.setAttribute("aria-pressed", String(on));
+    setPressed(btn, on);
   });
   document.querySelectorAll("[data-tab-panel]").forEach((panel) => {
     panel.hidden = panel.dataset.tabPanel !== tab;
   });
   try {
-    localStorage.setItem(EDITOR_TAB_KEY, tab);
+    storageSet(EDITOR_TAB_KEY, tab);
   } catch {
     // 저장 못 해도 동작에는 문제 없음
   }
   const panel = document.getElementById("side-panel");
   if (panel) panel.scrollTop = 0;
-  if (scroll && window.matchMedia("(max-width: 899px)").matches) {
+  if (scroll && isMobileLayout()) {
     panel?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 }
@@ -2336,11 +2935,16 @@ function switchEditorTab(tab, { scroll = false } = {}) {
 function syncTypeTiles(type) {
   document.querySelectorAll(".type-tile").forEach((tile) => {
     const on = tile.dataset.type === type;
-    tile.classList.toggle("is-active", on);
-    tile.setAttribute("aria-pressed", String(on));
+    setPressed(tile, on);
   });
   const title = document.getElementById("type-fields-title");
   if (title) title.textContent = TYPE_FIELD_TITLES[type] || "내용 입력";
+}
+
+/** 선택 표시(is-active)와 스크린리더용 상태(aria-pressed)를 함께 바꾼다. */
+function setPressed(btn, on) {
+  btn.classList.toggle("is-active", Boolean(on));
+  btn.setAttribute("aria-pressed", String(Boolean(on)));
 }
 
 /* ---------- 디자인 타일/견본 상태 동기화 ---------- */
@@ -2353,8 +2957,8 @@ function syncDesignUi() {
   const bgGradient = document.getElementById("bg-gradient-toggle")?.checked;
 
   document.querySelectorAll('[data-swatch-target="dots"] .swatch[data-color]').forEach((sw) => {
-    sw.classList.toggle(
-      "is-active",
+    setPressed(
+      sw,
       !dotsTransparent && !dotsGradient && sw.dataset.color === dotsColor,
     );
   });
@@ -2363,11 +2967,11 @@ function syncDesignUi() {
       sw.dataset.color === "transparent"
         ? bgTransparent
         : !bgTransparent && !bgGradient && sw.dataset.color === bgColor;
-    sw.classList.toggle("is-active", on);
+    setPressed(sw, on);
   });
 
   document.querySelectorAll('[data-swatch-target="dots"] .swatch[data-color="transparent"]').forEach((sw) => {
-    sw.classList.toggle("is-active", Boolean(dotsTransparent));
+    setPressed(sw, dotsTransparent);
   });
   const holeHint = document.getElementById("dots-hole-hint");
   if (holeHint) holeHint.hidden = !dotsTransparent;
@@ -2380,15 +2984,14 @@ function syncDesignUi() {
     group.hidden = Boolean(transparent);
     group.querySelectorAll("button[data-mode]").forEach((btn) => {
       const on = (btn.dataset.mode === "gradient") === Boolean(gradientOn);
-      btn.classList.toggle("is-active", on);
-      btn.setAttribute("aria-pressed", String(on));
+      setPressed(btn, on);
     });
   });
 
   // QR 전체 모양
   const qrShape = document.getElementById("shape-select")?.value;
   document.querySelectorAll(".shape-tile[data-qr-shape]").forEach((tile) => {
-    tile.classList.toggle("is-active", tile.dataset.qrShape === qrShape);
+    setPressed(tile, tile.dataset.qrShape === qrShape);
   });
 
   // 그라데이션 편집기 (종류 버튼, 각도 표시, 미리보기 막대)
@@ -2396,8 +2999,7 @@ function syncDesignUi() {
     const value = document.getElementById(group.dataset.segTarget)?.value;
     group.querySelectorAll("button[data-value]").forEach((btn) => {
       const on = btn.dataset.value === value;
-      btn.classList.toggle("is-active", on);
-      btn.setAttribute("aria-pressed", String(on));
+      setPressed(btn, on);
     });
   });
   ["dots", "bg"].forEach((prefix) => {
@@ -2431,14 +3033,14 @@ function syncDesignUi() {
 
   const dotsType = document.getElementById("dots-type-select")?.value;
   document.querySelectorAll(".shape-tile[data-dots-type]").forEach((tile) => {
-    tile.classList.toggle("is-active", tile.dataset.dotsType === dotsType);
+    setPressed(tile, tile.dataset.dotsType === dotsType);
   });
 
   const cornerSquareType = document.getElementById("corners-square-type-select")?.value;
   const cornerDotType = document.getElementById("corners-dot-type-select")?.value;
   document.querySelectorAll(".shape-tile[data-corner-style]").forEach((tile) => {
     const [sq, dot] = CORNER_STYLES[tile.dataset.cornerStyle] || [];
-    tile.classList.toggle("is-active", sq === cornerSquareType && dot === cornerDotType);
+    setPressed(tile, sq === cornerSquareType && dot === cornerDotType);
   });
 }
 
@@ -2476,8 +3078,7 @@ function syncFormatButtons() {
   const ext = document.getElementById("download-ext-select").value;
   document.querySelectorAll(".format-btn").forEach((btn) => {
     const on = btn.dataset.ext === ext;
-    btn.classList.toggle("is-active", on);
-    btn.setAttribute("aria-pressed", String(on));
+    setPressed(btn, on);
   });
   const hint = document.getElementById("format-hint");
   if (hint) hint.textContent = FORMAT_HINTS[ext] || "";
@@ -2487,10 +3088,9 @@ function syncFormatButtons() {
 
 /* ---------- QR 전체화면 ---------- */
 function openQrFullscreen() {
-  const type = document.getElementById("qr-type-select").value;
-  const data = buildDataString(type);
-  if (!data) return;
-  const settings = collectSettingsFromForm();
+  const current = prepareCurrentQr();
+  if (!current) return;
+  const { type, data, settings } = current;
 
   const holePunch = {
     dots: settings.dotsOptions?.color === "transparent",
@@ -2508,6 +3108,8 @@ function openQrFullscreen() {
   makeQrSvgResponsive(temp);
   const el = temp.firstElementChild;
   if (!el) return;
+
+  setQrAccessibleName(el, type);
 
   const overlay = document.getElementById("qr-fullscreen");
   const box = document.getElementById("qr-fullscreen-box");
@@ -2528,6 +3130,7 @@ function openQrFullscreen() {
   overlay.classList.toggle("is-dark", isDark);
 
   overlay.hidden = false;
+  document.getElementById("qr-fullscreen-close").focus();
   if (overlay.requestFullscreen) {
     overlay.requestFullscreen().catch(() => {
       // 전체화면 API가 막힌 환경(iOS Safari 등)에서는 화면 위 오버레이로만 보여준다
@@ -2540,8 +3143,13 @@ function closeQrFullscreen() {
   if (overlay.hidden) return;
   overlay.hidden = true;
   document.getElementById("qr-fullscreen-box").replaceChildren();
+  const restoreFocus = () =>
+    document.getElementById("btn-fullscreen").focus({ preventScroll: true });
   if (document.fullscreenElement) {
-    document.exitFullscreen().catch(() => {});
+    // 전체화면이 끝나기 전에는 바깥 버튼에 포커스를 줄 수 없다
+    document.exitFullscreen().catch(() => {}).then(restoreFocus);
+  } else {
+    restoreFocus();
   }
 }
 
@@ -2553,7 +3161,7 @@ function initEditorUi() {
   });
   let savedTab = "content";
   try {
-    savedTab = localStorage.getItem(EDITOR_TAB_KEY) || "content";
+    savedTab = storageGet(EDITOR_TAB_KEY) || "content";
   } catch {
     savedTab = "content";
   }
@@ -2567,7 +3175,7 @@ function initEditorUi() {
       const firstInput = document.querySelector(
         `#type-fields-${tile.dataset.type} input, #type-fields-${tile.dataset.type} textarea`,
       );
-      if (firstInput && !window.matchMedia("(max-width: 899px)").matches) {
+      if (firstInput && !isMobileLayout()) {
         firstInput.focus();
       }
     });
@@ -2696,14 +3304,23 @@ function initEditorUi() {
   // 전체화면
   document.getElementById("btn-fullscreen").addEventListener("click", openQrFullscreen);
   document.getElementById("qr-fullscreen").addEventListener("click", closeQrFullscreen);
+  // 모바일에서는 작은 미리보기를 눌러도 크게 볼 수 있다
+  document.getElementById("qr-preview").addEventListener("click", () => {
+    if (isMobileLayout() && currentQrCode) openQrFullscreen();
+  });
   document.addEventListener("fullscreenchange", () => {
     if (!document.fullscreenElement) closeQrFullscreen();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    closeQrFullscreen();
-    if (document.getElementById("export-modal").style.display === "flex") {
-      closeExportModal();
+    const fullscreenEl = document.getElementById("qr-fullscreen");
+    if (e.key === "Tab") {
+      // 알림 창(app-dialog)이 떠 있으면 그쪽에서 이미 처리했다
+      if (e.defaultPrevented) return;
+      if (!fullscreenEl.hidden) trapTabKey(e, fullscreenEl);
+      else if (activeModal) trapTabKey(e, activeModal.el);
+    } else if (e.key === "Escape") {
+      if (!fullscreenEl.hidden) closeQrFullscreen();
+      else activeModal?.close();
     }
   });
 
@@ -2781,7 +3398,7 @@ function showToast(message) {
 async function getCurrentQrPngBlob() {
   if (currentHolePunchedSvg) {
     const { el, width, height } = currentHolePunchedSvg;
-    const svgString = new XMLSerializer().serializeToString(el);
+    const svgString = serializeSvg(el);
     const svgUrl = URL.createObjectURL(new Blob([svgString], { type: "image/svg+xml" }));
     try {
       const img = await loadImageFromUrl(svgUrl);
@@ -2800,10 +3417,7 @@ async function getCurrentQrPngBlob() {
 }
 
 async function copyQrToClipboard() {
-  const type = document.getElementById("qr-type-select").value;
-  const data = buildDataString(type);
-  if (!data) return;
-  renderQrPreviewAuto(data, collectSettingsFromForm());
+  if (!prepareCurrentQr()) return;
 
   if (!window.isSecureContext) {
     // 브라우저는 https 또는 localhost에서만 클립보드 쓰기를 허용한다

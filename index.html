@@ -25,9 +25,15 @@
     <!-- 테마 FOUC 방지: CSS 로드 전에 data-theme 속성을 즉시 적용 -->
     <script>
       (function () {
-        var t =
-          localStorage.getItem("qrgen-theme") ||
-          (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        var t = null;
+        try {
+          t = localStorage.getItem("qrgen-theme");
+        } catch (e) {
+          // localStorage를 못 쓰는 환경이면 시스템 설정을 따름
+        }
+        if (!t) {
+          t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
         document.documentElement.setAttribute("data-theme", t);
       })();
     </script>
@@ -36,10 +42,10 @@
 
     <!-- 외부 도메인 미리 연결 + 편집 화면 미리 받아두기 -->
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-    <link rel="preconnect" href="https://unpkg.com" crossorigin />
     <link rel="prefetch" href="/app" />
-    <link rel="prefetch" href="/editor.css?v=2.0.0" />
-    <link rel="prefetch" href="/app.js?v=2.0.0" />
+    <link rel="prefetch" href="/editor.css?v=2.1.0" />
+    <link rel="prefetch" href="/app.js?v=2.1.0" />
+    <link rel="prefetch" href="/vendor/qr-code-styling/qr-code-styling.js?v=1.9.2" />
     <script type="speculationrules">
       {
         "prerender": [{ "source": "list", "urls": ["/app"], "eagerness": "moderate" }]
@@ -161,7 +167,7 @@
       @font-face { font-family: "NanumSquare"; font-weight: 800; font-display: swap; src: url("https://cdn.jsdelivr.net/gh/moonspam/NanumSquare@master/NanumSquareEB.woff2") format("woff2"); }
     </style>
 
-    <link rel="stylesheet" href="/landing.css?v=2.0.0" />
+    <link rel="stylesheet" href="/landing.css?v=2.1.0" />
   </head>
 
   <body>
