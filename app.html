@@ -1036,6 +1036,23 @@
           <button type="button" class="format-btn" data-ext="svg">SVG</button>
         </div>
         <p class="field-hint" id="format-hint"></p>
+        <div id="export-size-fields" hidden>
+          <label>
+            긴 변의 크기
+            <select id="export-size">
+              <option value="">디자인 크기</option>
+              <option value="512">512 px</option>
+              <option value="1024">1024 px</option>
+              <option value="2048">2048 px</option>
+              <option value="custom">직접 입력</option>
+            </select>
+          </label>
+          <label id="export-custom-field" hidden>
+            직접 입력 (50~4096 px)
+            <input id="export-custom" type="number" min="50" max="4096" required inputmode="numeric" />
+          </label>
+          <output id="export-dimensions" class="field-hint" for="export-size export-custom"></output>
+        </div>
         <small id="export-transparent-note" style="display: none">JPEG는 투명을 지원하지 않아서 투명한 부분이 불투명하게 저장돼요. PNG·WEBP·SVG를 써 주세요.</small>
         <div id="export-contrast-warning" style="display: none">
           <div class="contrast-warning-box">

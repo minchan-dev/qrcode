@@ -506,6 +506,8 @@ button {
 .panel input[type="tel"],
 .panel input[type="number"],
 .panel input[type="datetime-local"],
+#export-size,
+#export-custom,
 .panel select,
 .panel textarea {
   width: 100%;
@@ -1242,7 +1244,13 @@ button {
   inset: 0;
   z-index: 40;
 }
+#export-size-fields:not([hidden]) {
+  display: grid;
+  gap: 8px;
+}
 .export-popover {
+  max-height: calc(100dvh - var(--topbar-h) - 16px);
+  overflow-y: auto;
   position: absolute;
   top: calc(var(--topbar-h) + 8px);
   right: 16px;

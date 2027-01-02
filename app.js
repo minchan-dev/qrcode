@@ -1522,7 +1522,11 @@ function updateExportTransparentNote() {
  * "내보내기" 버튼 클릭 시: 현재 입력값/스타일로 QR을 갱신한 뒤 다운로드 모달을 띔
  */
 function openExportModal() {
-  if (!prepareCurrentQr()) return;
+  const current = prepareCurrentQr();
+  if (!current) return;
+  const { width, height } = current.settings;
+  document.getElementById("export-size").options[0].textContent =
+    `디자인 크기 (${width} × ${height} px)`;
 
   // 내보내기 모달에도 동일한 대비 경고 표시
   const ratio = computeMinContrastRatio();
@@ -1614,30 +1618,51 @@ function loadImageFromUrl(src) {
 }
 
 /** 화면용 접근성 속성(role, aria-label)을 뺀 svg 문자열 */
-function serializeSvg(el) {
+function serializeSvg(el, dims) {
   const clone = el.cloneNode(true);
+  if (dims) {
+    if (!clone.hasAttribute("viewBox")) {
+      const w = clone.getAttribute("width");
+      const h = clone.getAttribute("height");
+      clone.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    }
+    clone.setAttribute("width", dims.width);
+    clone.setAttribute("height", dims.height);
+  }
   clone.removeAttribute("role");
   clone.removeAttribute("aria-label");
   return new XMLSerializer().serializeToString(clone);
 }
 
-/**
- * 도트 구멍 뚫기가 적용된 svg는 qr-code-styling의 기본 download()로 내보내면
- * 구멍이 사라진 채(내부적으로 옵션만 보고 svg를 다시 그리기 때문) 저장되므로,
- * 화면에 실제로 그려진(구멍이 반영된) svg 엘리먼트를 직접 직렬화/래스터화해서
- * 내보낸다.
- */
-async function downloadMaskedSvg({ el, width, height }, extension) {
-  const svgString = serializeSvg(el);
+function exportDimensions() {
+  const size = document.getElementById("export-size").value;
+  const custom = document.getElementById("export-custom");
+  const width = document.getElementById("width-input").valueAsNumber;
+  const height = document.getElementById("height-input").valueAsNumber;
+  if (!size) return { width, height };
+  if (size === "custom" && !custom.validity.valid) return null;
+  const longest = size === "custom" ? custom.valueAsNumber : Number(size);
+  const scale = longest / Math.max(width, height);
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
 
-  if (extension === "svg") {
-    triggerBlobDownload(
-      new Blob([svgString], { type: "image/svg+xml" }),
-      "qrcode.svg",
-    );
-    return;
-  }
+function syncExportSize() {
+  const size = document.getElementById("export-size");
+  document.getElementById("export-size-fields").hidden =
+    document.getElementById("download-ext-select").value === "svg";
+  document.getElementById("export-custom-field").hidden = size.value !== "custom";
+  const dims = exportDimensions();
+  document.getElementById("export-dimensions").textContent = dims
+    ? `저장 크기: ${dims.width} × ${dims.height} px`
+    : "50부터 4096까지 정수로 입력하세요.";
+}
 
+// QR을 다시 배치하지 않고 원본 SVG의 좌표계를 유지해 여백과 로고도 함께 확대한다.
+async function downloadRaster(el, { width, height }, extension) {
+  const svgString = serializeSvg(el, { width, height });
   const svgUrl = URL.createObjectURL(
     new Blob([svgString], { type: "image/svg+xml" }),
   );
@@ -1653,27 +1678,55 @@ async function downloadMaskedSvg({ el, width, height }, extension) {
         : extension === "webp"
           ? "image/webp"
           : "image/png";
-    canvas.toBlob((blob) => {
-      if (blob) triggerBlobDownload(blob, `qrcode.${extension}`);
-    }, mime);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, mime));
+    if (!blob || blob.type !== mime) {
+      showToast("이 브라우저에서는 이 형식으로 저장할 수 없어요. PNG로 시도해 주세요.");
+      return;
+    }
+    triggerBlobDownload(blob, `qrcode.${extension}`);
   } finally {
     URL.revokeObjectURL(svgUrl);
   }
 }
 
 /** 모달의 "다운로드" 버튼 클릭 시: 선택한 확장자로 현재 QR 코드 다운로드 */
-function downloadQrCode() {
+async function downloadQrCode() {
   if (!currentQrCode) {
     showAlert("먼저 QR 코드를 생성해주세요.");
     return;
   }
 
   const extension = document.getElementById("download-ext-select").value;
-  if (currentHolePunchedSvg) {
-    downloadMaskedSvg(currentHolePunchedSvg, extension);
+  const qr = currentQrCode;
+  const masked = currentHolePunchedSvg;
+
+  const dims = exportDimensions();
+  if (extension !== "svg" && !dims) {
+    document.getElementById("export-custom").reportValidity();
     return;
   }
-  currentQrCode.download({ name: "qrcode", extension });
+
+  const button = document.getElementById("btn-download");
+  button.disabled = true;
+  try {
+    // 로고까지 그려지기를 기다린다. 구멍 뚫기는 화면에 적용한 마스크를 그대로 쓴다.
+    if (extension === "svg" && !masked) {
+      await qr.download({ name: "qrcode", extension });
+      return;
+    }
+    const raw = await qr.getRawData("svg");
+    const el = masked?.el ??
+      new DOMParser().parseFromString(await raw.text(), "image/svg+xml").documentElement;
+    if (extension === "svg") {
+      triggerBlobDownload(new Blob([serializeSvg(el)], { type: "image/svg+xml" }), "qrcode.svg");
+      return;
+    }
+    await downloadRaster(el, dims, extension);
+  } catch {
+    showToast("이미지를 저장하지 못했어요. 크기를 줄여 다시 시도해 주세요.");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 /* ==================== 스타일 저장/불러오기 (localStorage) ==================== */
@@ -2893,7 +2946,7 @@ const FORMAT_HINTS = {
   png: "가장 무난해요. 투명 배경도 지원해요.",
   jpeg: "용량이 작아요. 투명은 지원하지 않아요.",
   webp: "용량이 작고 투명도 지원해요.",
-  svg: "확대해도 안 깨져요. 인쇄용으로 추천해요.",
+  svg: "픽셀 크기 제한 없이 확대할 수 있어요. 인쇄용으로 추천해요.",
 };
 
 /** 입력칸 값을 바꾸고, 기존 리스너들이 반응하도록 change 이벤트를 보낸다. */
@@ -3075,6 +3128,7 @@ async function resetDesignToDefaults() {
 
 /* ---------- 다운로드 형식 버튼 ---------- */
 function syncFormatButtons() {
+  syncExportSize();
   const ext = document.getElementById("download-ext-select").value;
   document.querySelectorAll(".format-btn").forEach((btn) => {
     const on = btn.dataset.ext === ext;
@@ -3291,6 +3345,9 @@ function initEditorUi() {
 
   // 디자인 초기화
   document.getElementById("btn-reset-design").addEventListener("click", resetDesignToDefaults);
+
+  document.getElementById("export-size").addEventListener("change", syncExportSize);
+  document.getElementById("export-custom").addEventListener("input", syncExportSize);
 
   // 다운로드 형식 버튼
   document.querySelectorAll(".format-btn").forEach((btn) => {
